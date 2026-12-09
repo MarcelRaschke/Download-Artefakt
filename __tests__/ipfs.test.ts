@@ -209,13 +209,42 @@ describe('uploadToIpfs', () => {
     expect(result?.url).toBe('')
   })
 
-  test('skips with a warning when there are no files', async () => {
+  test('fails when there are no files', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ipfs-test-'))
-    expect(await ipfs.uploadToIpfs(dir, config(), [])).toBeNull()
-    expect(received).toHaveLength(0)
-    expect(core.warning).toHaveBeenCalledWith(
-      expect.stringContaining('no files found')
+    await expect(ipfs.uploadToIpfs(dir, config(), [])).rejects.toThrow(
+      'no files found'
     )
+    expect(received).toHaveLength(0)
+  })
+
+  test('rejects redirects without sending the artifact to the redirect target', async () => {
+    let reached = false
+    const destination = http.createServer((_req, res) => {
+      reached = true
+      res.end()
+    })
+    await new Promise<void>(resolve =>
+      destination.listen(0, '127.0.0.1', resolve)
+    )
+    const redirector = http.createServer((_req, res) => {
+      res.writeHead(307, {
+        location: `http://127.0.0.1:${(destination.address() as AddressInfo).port}/receive`
+      })
+      res.end()
+    })
+    await new Promise<void>(resolve =>
+      redirector.listen(0, '127.0.0.1', resolve)
+    )
+    try {
+      const url = `http://127.0.0.1:${(redirector.address() as AddressInfo).port}/`
+      await expect(
+        ipfs.uploadToIpfs(makeTree(), config({apiUrl: new URL(url)}), [])
+      ).rejects.toThrow('HTTP 307')
+      expect(reached).toBe(false)
+    } finally {
+      await new Promise<void>(resolve => redirector.close(() => resolve()))
+      await new Promise<void>(resolve => destination.close(() => resolve()))
+    }
   })
 
   test('retries on HTTP 5xx and succeeds', async () => {

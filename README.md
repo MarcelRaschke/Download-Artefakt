@@ -337,7 +337,7 @@ This fork can add the downloaded artifacts to IPFS right after a successful down
 | `ipfs-upload` | `false` | Enable the upload. |
 | `ipfs-api-url` | | Base URL of the Kubo RPC API or of the reverse proxy in front of it, without `/api/v0`. Required when enabled. |
 | `ipfs-api-auth` | | Full `Authorization` header value, e.g. `Bearer <token>` or `Basic <base64>`. Masked in logs. Credentials embedded in the URL are converted to Basic auth. |
-| `ipfs-source` | download `path` | Directory to upload. The workspace root is refused unless set explicitly. |
+| `ipfs-source` | staging root | Optional relative subdirectory within the isolated staging directory. Absolute paths and paths escaping staging are refused. |
 | `ipfs-pin` | `true` | Pin the content on the node. |
 | `ipfs-cid-version` | `1` | `0` or `1`. |
 | `ipfs-gateway-url` | | Gateway base URL for the `ipfs-url` output. |
@@ -350,10 +350,10 @@ This fork can add the downloaded artifacts to IPFS right after a successful down
 | Output | Description |
 | --- | --- |
 | `ipfs-cid` | Root CID of the uploaded directory. |
-| `ipfs-cids` | JSON object `{"<artifact name>": "<cid>"}` with the CID of each artifact directory. |
+| `ipfs-cids` | JSON object mapping names to CIDs for independently uploaded artifact directories. For multiple merged artifacts this is `{}`. |
 | `ipfs-url` | `<ipfs-gateway-url>/ipfs/<ipfs-cid>/`, empty without a gateway. |
 
-The root CID is identical to `ipfs add -r --cid-version=1 <path>` on the same directory. Symlinks and special files are skipped. With `ipfs-upload: false` (default) the action behaves exactly like upstream.
+Artifacts are downloaded a second time into a fresh temporary staging directory; only that isolated content is sent to IPFS. The staging directory is removed afterwards. Redirects are rejected. An empty selection, empty source, or staging digest mismatch fails the action. The root CID is identical to `ipfs add -r --cid-version=1 <staged path>` on the same directory. Symlinks and special files are skipped. With `ipfs-upload: false` (default) the action behaves exactly like upstream.
 
 ### Example
 
@@ -397,4 +397,4 @@ ipfs-rpc.example.com {
 
 Recent Kubo versions can also enforce auth themselves via [`API.Authorizations`](https://github.com/ipfs/kubo/blob/master/docs/config.md#apiauthorizations); combine it with TLS termination in front.
 
-The `IPFS E2E` workflow runs the action against a real `ipfs/kubo` container and checks the CID against `ipfs add -r` on the same directory, the pin, URL-encoded non-ASCII file names and the workspace guard.
+The `IPFS E2E` workflow runs the action against a real `ipfs/kubo` container and checks the CID against `ipfs add -r` on the same directory, the pin, URL-encoded non-ASCII file names and rejection of empty artifact selections.

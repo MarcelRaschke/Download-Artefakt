@@ -58,7 +58,7 @@ inputs:
       Pass it from a secret. It is masked in logs.'
     required: false
   ipfs-source:
-    description: 'Directory to upload. Defaults to the resolved download path. Uploading the whole workspace is refused unless set explicitly.'
+    description: 'Optional relative subdirectory inside the isolated IPFS staging directory. Absolute and outside paths are refused.'
     required: false
   ipfs-pin:
     description: 'Pin the uploaded content on the IPFS node.'
@@ -89,7 +89,7 @@ outputs:
   ipfs-cid:
     description: 'Root CID of the uploaded directory (empty if ipfs-upload is false)'
   ipfs-cids:
-    description: 'JSON object mapping each artifact name to the CID of its directory'
+    description: 'JSON object mapping artifact names to directory CIDs; empty for merged artifacts'
   ipfs-url:
     description: 'Gateway URL of the root CID, if ipfs-gateway-url is set'
 runs:

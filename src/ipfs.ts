@@ -23,7 +23,7 @@ export interface IpfsConfig {
   pin: boolean
   cidVersion: 0 | 1
   gatewayUrl: string
-  /** Directory to upload. Empty means: the resolved download path. */
+  /** Relative directory inside the isolated staging directory. */
   source: string
   retries: number
   timeoutMs: number
@@ -304,6 +304,7 @@ export async function addToKubo(
     try {
       const response = await fetch(url, {
         method: 'POST',
+        redirect: 'manual',
         headers,
         body: await buildAddForm(entries),
         signal: AbortSignal.timeout(config.timeoutMs)
@@ -342,7 +343,7 @@ export async function uploadToIpfs(
   source: string,
   config: IpfsConfig,
   artifacts: ArtifactLocation[]
-): Promise<IpfsUploadResult | null> {
+): Promise<IpfsUploadResult> {
   const stat = await fs.promises.stat(source).catch(() => null)
   if (!stat || !stat.isDirectory()) {
     throw new Error(`IPFS source '${source}' is not a directory`)
@@ -351,8 +352,7 @@ export async function uploadToIpfs(
   const entries = await collectTree(source)
   const files = entries.filter(e => e.kind === 'file')
   if (files.length === 0) {
-    core.warning(`IPFS upload skipped: no files found in '${source}'`)
-    return null
+    throw new Error(`IPFS upload failed: no files found in '${source}'`)
   }
   const bytes = files.reduce(
     (sum, f) => sum + (f.kind === 'file' ? f.size : 0),
