@@ -17,6 +17,7 @@ See also [upload-artifact](https://github.com/actions/upload-artifact).
   - [Download multiple (filtered) Artifacts to the same directory](#download-multiple-filtered-artifacts-to-the-same-directory)
   - [Download Artifacts from other Workflow Runs or Repositories](#download-artifacts-from-other-workflow-runs-or-repositories)
   - [Maintaining File Permissions](#maintaining-file-permissions)
+- [IPFS upload (fork extension)](#ipfs-upload-fork-extension)
 
 ## What's new
 
@@ -325,3 +326,75 @@ If you must preserve permissions, you can `tar` all of your files together befor
     name: my_files.tar
 
 ```
+## IPFS upload (fork extension)
+
+This fork can add the downloaded artifacts to IPFS right after a successful download. It talks to the [Kubo RPC API](https://docs.ipfs.tech/reference/kubo/rpc/) (`POST /api/v0/add`) with Node's built-in `fetch`; no extra dependencies are bundled. Files are streamed from disk, not buffered in memory.
+
+### Inputs
+
+| Input | Default | Description |
+| --- | --- | --- |
+| `ipfs-upload` | `false` | Enable the upload. |
+| `ipfs-api-url` | | Base URL of the Kubo RPC API or of the reverse proxy in front of it, without `/api/v0`. Required when enabled. |
+| `ipfs-api-auth` | | Full `Authorization` header value, e.g. `Bearer <token>` or `Basic <base64>`. Masked in logs. Credentials embedded in the URL are converted to Basic auth. |
+| `ipfs-source` | download `path` | Directory to upload. The workspace root is refused unless set explicitly. |
+| `ipfs-pin` | `true` | Pin the content on the node. |
+| `ipfs-cid-version` | `1` | `0` or `1`. |
+| `ipfs-gateway-url` | | Gateway base URL for the `ipfs-url` output. |
+| `ipfs-allow-insecure` | `false` | Allow `http://` to non-loopback hosts. Loopback is always allowed. |
+| `ipfs-retries` | `3` | Retries on network errors, HTTP 429 and 5xx, with exponential backoff. 4xx (e.g. 401) fails immediately. |
+| `ipfs-timeout` | `600` | Timeout per attempt in seconds. |
+
+### Outputs
+
+| Output | Description |
+| --- | --- |
+| `ipfs-cid` | Root CID of the uploaded directory. |
+| `ipfs-cids` | JSON object `{"<artifact name>": "<cid>"}` with the CID of each artifact directory. |
+| `ipfs-url` | `<ipfs-gateway-url>/ipfs/<ipfs-cid>/`, empty without a gateway. |
+
+The root CID is identical to `ipfs add -r --cid-version=1 <path>` on the same directory. Symlinks and special files are skipped. With `ipfs-upload: false` (default) the action behaves exactly like upstream.
+
+### Example
+
+```yaml
+- uses: MarcelRaschke/Download-Artefakt@<commit-sha>
+  id: dl
+  with:
+    pattern: site-*
+    path: dist-site
+    ipfs-upload: true
+    ipfs-api-url: https://ipfs-rpc.example.com
+    ipfs-api-auth: Bearer ${{ secrets.IPFS_RPC_TOKEN }}
+    ipfs-gateway-url: https://ipfs.example.com
+
+- run: echo "Published ${{ steps.dl.outputs.ipfs-cid }} -> ${{ steps.dl.outputs.ipfs-url }}"
+```
+
+### Securing the Kubo RPC API
+
+The RPC API on port 5001 has full admin rights over the node. Keep it bound to `127.0.0.1` and expose only `/api/v0/add` (and whatever else you need) through an authenticated TLS reverse proxy. A minimal Caddy example:
+
+```caddyfile
+ipfs-rpc.example.com {
+	@add {
+		method POST
+		path /api/v0/add
+		header Authorization "Bearer {$IPFS_RPC_TOKEN}"
+	}
+	handle @add {
+		request_body {
+			max_size 2GB
+		}
+		reverse_proxy 127.0.0.1:5001 {
+			header_up -Authorization
+			header_up -Origin
+		}
+	}
+	respond 403
+}
+```
+
+Recent Kubo versions can also enforce auth themselves via [`API.Authorizations`](https://github.com/ipfs/kubo/blob/master/docs/config.md#apiauthorizations); combine it with TLS termination in front.
+
+The `IPFS E2E` workflow runs the action against a real `ipfs/kubo` container and checks the CID against `ipfs add -r` on the same directory, the pin, URL-encoded non-ASCII file names and the workspace guard.

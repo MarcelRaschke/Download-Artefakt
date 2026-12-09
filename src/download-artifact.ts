@@ -5,6 +5,7 @@ import artifactClient from '@actions/artifact'
 import type {Artifact, FindOptions} from '@actions/artifact'
 import {Minimatch} from 'minimatch'
 import {Inputs, Outputs, DigestMismatchBehavior} from './constants.js'
+import {readIpfsConfig, uploadToIpfs, writeIpfsSummary} from './ipfs.js'
 
 const PARALLEL_DOWNLOADS = 5
 
@@ -61,6 +62,28 @@ export async function run(): Promise<void> {
   const isDownloadByIds = !!inputs.artifactIds
   const resolvedPath = path.resolve(inputs.path)
   core.debug(`Resolved path is ${resolvedPath}`)
+
+  // Validate IPFS settings before downloading anything (fail fast)
+  const ipfsConfig = readIpfsConfig()
+  let ipfsSource = ''
+  if (ipfsConfig) {
+    ipfsSource = path.resolve(
+      ipfsConfig.source
+        ? ipfsConfig.source.replace(/^~/, os.homedir())
+        : resolvedPath
+    )
+    const workspace = process.env['GITHUB_WORKSPACE']
+    if (
+      !ipfsConfig.source &&
+      workspace &&
+      ipfsSource === path.resolve(workspace)
+    ) {
+      throw new Error(
+        `Refusing to upload the whole workspace to IPFS. Set 'path' to a dedicated directory ` +
+          `or set 'ipfs-source' explicitly.`
+      )
+    }
+  }
 
   const options: FindOptions = {}
   if (inputs.token) {
@@ -182,16 +205,16 @@ export async function run(): Promise<void> {
     })
   }
 
+  const destinationFor = (artifact: Artifact): string =>
+    isSingleArtifactDownload || inputs.mergeMultiple || artifacts.length === 1
+      ? resolvedPath
+      : path.join(resolvedPath, artifact.name)
+
   const downloadPromises = artifacts.map(artifact => ({
     name: artifact.name,
     promise: artifactClient.downloadArtifact(artifact.id, {
       ...options,
-      path:
-        isSingleArtifactDownload ||
-        inputs.mergeMultiple ||
-        artifacts.length === 1
-          ? resolvedPath
-          : path.join(resolvedPath, artifact.name),
+      path: destinationFor(artifact),
       expectedHash: artifact.digest,
       skipDecompress: inputs.skipDecompress
     })
@@ -244,6 +267,20 @@ export async function run(): Promise<void> {
   core.info(`Total of ${artifacts.length} artifact(s) downloaded`)
   core.setOutput(Outputs.DownloadPath, resolvedPath)
   core.info('Download artifact has finished successfully')
+
+  if (ipfsConfig && artifacts.length) {
+    const locations = artifacts.map(artifact => ({
+      name: artifact.name,
+      directory: destinationFor(artifact)
+    }))
+    const result = await uploadToIpfs(ipfsSource, ipfsConfig, locations)
+    if (result) {
+      core.setOutput(Outputs.IpfsCid, result.cid)
+      core.setOutput(Outputs.IpfsCids, JSON.stringify(result.cids))
+      core.setOutput(Outputs.IpfsUrl, result.url)
+      await writeIpfsSummary(result)
+    }
+  }
 }
 
 run().catch(err =>

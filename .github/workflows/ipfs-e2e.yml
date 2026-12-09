@@ -1,0 +1,113 @@
+name: IPFS E2E
+
+on:
+  push:
+    paths-ignore:
+      - '**.md'
+  pull_request:
+    paths-ignore:
+      - '**.md'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  kubo:
+    name: Download + add to Kubo
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    services:
+      kubo:
+        image: ipfs/kubo:v0.38.1
+        ports:
+          # Bound to the runner only. Never publish the RPC port in production.
+          - 127.0.0.1:5001:5001
+        options: >-
+          --health-cmd "ipfs id"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Create test artifacts
+        shell: bash
+        run: |
+          mkdir -p e2e/web/assets e2e/docs
+          echo '<h1>Blue Dimension</h1>' > e2e/web/index.html
+          head -c 1048576 /dev/urandom > e2e/web/assets/blob.bin
+          echo 'Umlaut und Leerzeichen' > "e2e/docs/Über uns 土.txt"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ipfs-e2e-web
+          path: e2e/web
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ipfs-e2e-docs
+          path: e2e/docs
+
+      - name: Download and add to IPFS
+        id: dl
+        uses: ./
+        with:
+          pattern: ipfs-e2e-*
+          path: ipfs-out
+          ipfs-upload: true
+          ipfs-api-url: http://127.0.0.1:5001
+          ipfs-gateway-url: https://ipfs.example.com
+
+      - name: Verify CID, pin and content against Kubo
+        shell: bash
+        env:
+          CID: ${{ steps.dl.outputs.ipfs-cid }}
+          CIDS: ${{ steps.dl.outputs.ipfs-cids }}
+          URL: ${{ steps.dl.outputs.ipfs-url }}
+          KUBO: ${{ job.services.kubo.id }}
+        run: |
+          set -euo pipefail
+          api() { curl -fsS -X POST "http://127.0.0.1:5001/api/v0/$1"; }
+
+          test -n "$CID" || { echo "FAIL: empty ipfs-cid"; exit 1; }
+
+          # Independent reference: let Kubo hash the same directory itself
+          docker cp ipfs-out "$KUBO":/tmp/reference
+          expected=$(docker exec "$KUBO" ipfs add -r -Q -n --cid-version=1 /tmp/reference)
+          echo "action CID:    $CID"
+          echo "reference CID: $expected"
+          test "$CID" = "$expected" || { echo "FAIL: CID mismatch"; exit 1; }
+
+          api "pin/ls?arg=$CID&type=recursive" | grep -q "$CID" \
+            || { echo "FAIL: root not pinned"; exit 1; }
+
+          got=$(api "cat?arg=$CID/ipfs-e2e-web/index.html")
+          test "$got" = '<h1>Blue Dimension</h1>' || { echo "FAIL: content"; exit 1; }
+          api "cat?arg=$CID/ipfs-e2e-docs/%C3%9Cber%20uns%20%E5%9C%9F.txt" | grep -q Umlaut \
+            || { echo "FAIL: encoded filename"; exit 1; }
+
+          web=$(jq -r '."ipfs-e2e-web"' <<<"$CIDS")
+          web_ref=$(docker exec "$KUBO" ipfs add -r -Q -n --cid-version=1 /tmp/reference/ipfs-e2e-web)
+          test "$web" = "$web_ref" || { echo "FAIL: per-artifact CID"; exit 1; }
+
+          test "$URL" = "https://ipfs.example.com/ipfs/$CID/" || { echo "FAIL: url"; exit 1; }
+          echo "PASS"
+
+      - name: Refuses whole workspace
+        id: guard
+        continue-on-error: true
+        uses: ./
+        with:
+          pattern: ipfs-e2e-*
+          merge-multiple: true
+          ipfs-upload: true
+          ipfs-api-url: http://127.0.0.1:5001
+
+      - name: Verify guard
+        shell: bash
+        run: test "${{ steps.guard.outcome }}" = "failure"

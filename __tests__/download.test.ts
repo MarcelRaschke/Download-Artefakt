@@ -1,4 +1,11 @@
-import {jest, describe, test, expect, beforeEach} from '@jest/globals'
+import {
+  jest,
+  describe,
+  test,
+  expect,
+  beforeEach,
+  afterEach
+} from '@jest/globals'
 import * as path from 'path'
 
 // Mock @actions/github before importing modules that use it
@@ -602,5 +609,90 @@ describe('download', () => {
       456,
       expect.objectContaining({skipDecompress: true})
     )
+  })
+
+  describe('ipfs upload', () => {
+    const originalWorkspace = process.env['GITHUB_WORKSPACE']
+
+    afterEach(() => {
+      if (originalWorkspace === undefined)
+        delete process.env['GITHUB_WORKSPACE']
+      else process.env['GITHUB_WORKSPACE'] = originalWorkspace
+      jest.restoreAllMocks()
+    })
+
+    test('refuses to upload the whole workspace and downloads nothing', async () => {
+      process.env['GITHUB_WORKSPACE'] = '/some/artifact/path'
+      mockInputs({
+        [Inputs.IpfsUpload]: true,
+        [Inputs.IpfsApiUrl]: 'http://127.0.0.1:5001'
+      })
+
+      await expect(run()).rejects.toThrow(
+        'Refusing to upload the whole workspace to IPFS'
+      )
+      expect(artifact.default.getArtifact).not.toHaveBeenCalled()
+      expect(artifact.default.downloadArtifact).not.toHaveBeenCalled()
+    })
+
+    test('adds downloaded artifacts to IPFS and sets outputs', async () => {
+      const fs = await import('fs')
+      const os = await import('os')
+      const dest = fs.mkdtempSync(path.join(os.tmpdir(), 'dl-ipfs-'))
+      mockInputs({
+        [Inputs.Name]: '',
+        [Inputs.Pattern]: '',
+        [Inputs.Path]: dest,
+        [Inputs.IpfsUpload]: true,
+        [Inputs.IpfsApiUrl]: 'http://127.0.0.1:5001',
+        [Inputs.IpfsGatewayUrl]: 'https://ipfs.example.com'
+      })
+
+      const mockArtifacts = [
+        {id: 1, name: 'web', size: 10, digest: 'a'},
+        {id: 2, name: 'docs', size: 10, digest: 'b'}
+      ]
+      jest
+        .spyOn(artifact.default, 'listArtifacts')
+        .mockImplementation(() => Promise.resolve({artifacts: mockArtifacts}))
+      jest
+        .spyOn(artifact.default, 'downloadArtifact')
+        .mockImplementation(async (id, opts) => {
+          const target = opts?.path as string
+          fs.mkdirSync(target, {recursive: true})
+          fs.writeFileSync(path.join(target, `${id}.txt`), `artifact ${id}`)
+          return {digestMismatch: false}
+        })
+      const fetchSpy = jest.spyOn(globalThis, 'fetch').mockImplementation(
+        async () =>
+          new Response(
+            [
+              {Name: 'root/docs/2.txt', Hash: 'bafyDocsFile'},
+              {Name: 'root/docs', Hash: 'bafyDocs'},
+              {Name: 'root/web/1.txt', Hash: 'bafyWebFile'},
+              {Name: 'root/web', Hash: 'bafyWeb'},
+              {Name: 'root', Hash: 'bafyRoot'}
+            ]
+              .map(e => JSON.stringify(e))
+              .join('\n'),
+            {status: 200}
+          )
+      )
+
+      await run()
+
+      expect(fetchSpy).toHaveBeenCalledTimes(1)
+      const calledUrl = String(fetchSpy.mock.calls[0][0])
+      expect(calledUrl).toContain('http://127.0.0.1:5001/api/v0/add?')
+      expect(core.setOutput).toHaveBeenCalledWith('ipfs-cid', 'bafyRoot')
+      expect(core.setOutput).toHaveBeenCalledWith(
+        'ipfs-cids',
+        JSON.stringify({web: 'bafyWeb', docs: 'bafyDocs'})
+      )
+      expect(core.setOutput).toHaveBeenCalledWith(
+        'ipfs-url',
+        'https://ipfs.example.com/ipfs/bafyRoot/'
+      )
+    })
   })
 })

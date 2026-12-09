@@ -79042,7 +79042,7 @@ const _summary = new Summary();
  * @deprecated use `core.summary`
  */
 const markdownSummary = (/* unused pure expression or super */ null && (_summary));
-const summary = (/* unused pure expression or super */ null && (_summary));
+const summary_summary = _summary;
 //# sourceMappingURL=summary.js.map
 ;// CONCATENATED MODULE: ./node_modules/@actions/core/lib/path-utils.js
 
@@ -129276,6 +129276,16 @@ var Inputs;
     Inputs["ArtifactIds"] = "artifact-ids";
     Inputs["SkipDecompress"] = "skip-decompress";
     Inputs["DigestMismatch"] = "digest-mismatch";
+    Inputs["IpfsUpload"] = "ipfs-upload";
+    Inputs["IpfsApiUrl"] = "ipfs-api-url";
+    Inputs["IpfsApiAuth"] = "ipfs-api-auth";
+    Inputs["IpfsSource"] = "ipfs-source";
+    Inputs["IpfsPin"] = "ipfs-pin";
+    Inputs["IpfsCidVersion"] = "ipfs-cid-version";
+    Inputs["IpfsGatewayUrl"] = "ipfs-gateway-url";
+    Inputs["IpfsAllowInsecure"] = "ipfs-allow-insecure";
+    Inputs["IpfsRetries"] = "ipfs-retries";
+    Inputs["IpfsTimeout"] = "ipfs-timeout";
 })(Inputs || (Inputs = {}));
 var DigestMismatchBehavior;
 (function (DigestMismatchBehavior) {
@@ -129287,9 +129297,325 @@ var DigestMismatchBehavior;
 var Outputs;
 (function (Outputs) {
     Outputs["DownloadPath"] = "download-path";
+    Outputs["IpfsCid"] = "ipfs-cid";
+    Outputs["IpfsCids"] = "ipfs-cids";
+    Outputs["IpfsUrl"] = "ipfs-url";
 })(Outputs || (Outputs = {}));
 
+;// CONCATENATED MODULE: ./src/ipfs.ts
+
+
+
+
+/**
+ * Name of the synthetic top-level directory sent to the Kubo RPC API.
+ * The CID of a UnixFS directory does not depend on its own name, so this
+ * value never influences the resulting root CID.
+ */
+const IPFS_ROOT = 'root';
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
+const DEFAULT_RETRIES = 3;
+const DEFAULT_TIMEOUT_SECONDS = 600;
+const MAX_RETRIES = 10;
+class HttpError extends Error {
+    status;
+    constructor(status, message) {
+        super(message);
+        this.status = status;
+    }
+}
+const isLoopback = (url) => LOOPBACK_HOSTS.has(url.hostname);
+/** Origin and path only, never credentials or query parameters. */
+const redactUrl = (url) => `${url.origin}${url.pathname}`;
+function validateApiUrl(url, allowInsecure) {
+    if (url.protocol !== 'https:' && url.protocol !== 'http:') {
+        throw new Error(`Invalid 'ipfs-api-url' protocol '${url.protocol}'. Use https:// (or http:// on loopback).`);
+    }
+    if (url.protocol === 'http:' && !isLoopback(url) && !allowInsecure) {
+        throw new Error(`Refusing to send artifacts over plain HTTP to '${url.hostname}'. ` +
+            `Use https:// or set 'ipfs-allow-insecure: true' for trusted private networks.`);
+    }
+    if (url.port === '5001' && !isLoopback(url)) {
+        warning(`'ipfs-api-url' points to port 5001 on a non-loopback host. The Kubo RPC API grants full node control ` +
+            `and must not be exposed publicly. Put it behind an authenticated reverse proxy.`);
+    }
+}
+const parseIntInput = (name, fallback, min, max) => {
+    const raw = (getInput(name, { required: false }) ?? '').trim();
+    if (!raw)
+        return fallback;
+    const value = Number(raw);
+    if (!Number.isInteger(value) || value < min || value > max) {
+        throw new Error(`Invalid value for '${name}': '${raw}'. Expected an integer between ${min} and ${max}.`);
+    }
+    return value;
+};
+/** Reads and validates all IPFS inputs. Returns null when the upload is disabled. */
+function readIpfsConfig() {
+    if (!getBooleanInput(Inputs.IpfsUpload, { required: false })) {
+        return null;
+    }
+    const rawUrl = (getInput(Inputs.IpfsApiUrl, { required: false }) ?? '')
+        .trim()
+        .replace(/\/api\/v0\/?$/, '');
+    if (!rawUrl) {
+        throw new Error(`Input 'ipfs-api-url' is required when 'ipfs-upload' is true`);
+    }
+    let apiUrl;
+    try {
+        apiUrl = new URL(rawUrl);
+    }
+    catch {
+        throw new Error(`Invalid 'ipfs-api-url': not a valid URL`);
+    }
+    let auth = (getInput(Inputs.IpfsApiAuth, { required: false }) ?? '').trim();
+    // fetch() rejects URLs with embedded credentials; convert them to Basic auth.
+    if (apiUrl.username || apiUrl.password) {
+        const user = decodeURIComponent(apiUrl.username);
+        const pass = decodeURIComponent(apiUrl.password);
+        if (pass)
+            core_setSecret(pass);
+        if (!auth) {
+            auth = `Basic ${Buffer.from(`${user}:${pass}`).toString('base64')}`;
+        }
+        apiUrl.username = '';
+        apiUrl.password = '';
+    }
+    apiUrl.search = '';
+    apiUrl.hash = '';
+    if (!apiUrl.pathname.endsWith('/'))
+        apiUrl.pathname += '/';
+    if (auth)
+        core_setSecret(auth);
+    validateApiUrl(apiUrl, !!getBooleanInput(Inputs.IpfsAllowInsecure, { required: false }));
+    if (!auth && !isLoopback(apiUrl)) {
+        warning(`No 'ipfs-api-auth' set for a non-loopback IPFS API. Make sure the endpoint is protected.`);
+    }
+    const cidVersion = parseIntInput(Inputs.IpfsCidVersion, 1, 0, 1);
+    const pinRaw = (getInput(Inputs.IpfsPin, { required: false }) ?? '').trim();
+    const pin = pinRaw
+        ? getBooleanInput(Inputs.IpfsPin, { required: false })
+        : true;
+    const gatewayUrl = (getInput(Inputs.IpfsGatewayUrl, { required: false }) ?? '')
+        .trim()
+        .replace(/\/+$/, '');
+    if (gatewayUrl) {
+        try {
+            new URL(gatewayUrl);
+        }
+        catch {
+            throw new Error(`Invalid 'ipfs-gateway-url': not a valid URL`);
+        }
+    }
+    return {
+        apiUrl,
+        auth,
+        pin,
+        cidVersion,
+        gatewayUrl,
+        source: (getInput(Inputs.IpfsSource, { required: false }) ?? '').trim(),
+        retries: parseIntInput(Inputs.IpfsRetries, DEFAULT_RETRIES, 0, MAX_RETRIES),
+        timeoutMs: parseIntInput(Inputs.IpfsTimeout, DEFAULT_TIMEOUT_SECONDS, 1, 21600) *
+            1000,
+        retryBaseMs: 1000
+    };
+}
+/**
+ * Depth-first walk with sorted names. Every directory appears before its
+ * children and siblings stay contiguous, which is the ordering the Kubo
+ * multipart parser requires. Symlinks and special files are skipped so the
+ * upload can never leave the source directory.
+ */
+async function collectTree(source) {
+    const entries = [];
+    const walk = async (absDir, relDir) => {
+        const dirents = await external_fs_.promises.readdir(absDir, { withFileTypes: true });
+        dirents.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+        for (const dirent of dirents) {
+            const abs = external_path_.join(absDir, dirent.name);
+            const rel = relDir ? `${relDir}/${dirent.name}` : dirent.name;
+            if (dirent.isSymbolicLink()) {
+                warning(`IPFS upload: skipping symbolic link '${rel}'`);
+            }
+            else if (dirent.isDirectory()) {
+                entries.push({ kind: 'dir', rel });
+                await walk(abs, rel);
+            }
+            else if (dirent.isFile()) {
+                const { size } = await external_fs_.promises.stat(abs);
+                entries.push({ kind: 'file', rel, abs, size });
+            }
+            else {
+                warning(`IPFS upload: skipping special file '${rel}'`);
+            }
+        }
+    };
+    await walk(source, '');
+    return entries;
+}
+/** Multipart body for POST /api/v0/add. Files are streamed from disk, not buffered. */
+async function buildAddForm(entries) {
+    const form = new FormData();
+    const partName = (rel) => encodeURIComponent(rel ? `${IPFS_ROOT}/${rel}` : IPFS_ROOT);
+    const dirBlob = () => new Blob([], { type: 'application/x-directory' });
+    form.append('file', dirBlob(), partName(''));
+    for (const entry of entries) {
+        if (entry.kind === 'dir') {
+            form.append('file', dirBlob(), partName(entry.rel));
+        }
+        else {
+            const blob = await external_fs_.openAsBlob(entry.abs, {
+                type: 'application/octet-stream'
+            });
+            form.append('file', blob, partName(entry.rel));
+        }
+    }
+    return form;
+}
+function parseAddResponse(body) {
+    const results = [];
+    for (const line of body.split('\n')) {
+        const trimmed = line.trim();
+        if (!trimmed)
+            continue;
+        let parsed;
+        try {
+            parsed = JSON.parse(trimmed);
+        }
+        catch {
+            throw new Error(`Unexpected IPFS API response line: ${trimmed.slice(0, 200)}`);
+        }
+        if (typeof parsed.Message === 'string' && !parsed.Hash) {
+            throw new Error(`IPFS API error: ${parsed.Message}`);
+        }
+        if (typeof parsed.Name === 'string' && typeof parsed.Hash === 'string') {
+            results.push(parsed);
+        }
+    }
+    return results;
+}
+const errorMessageFromBody = (body) => {
+    try {
+        const parsed = JSON.parse(body);
+        if (parsed && typeof parsed.Message === 'string')
+            return parsed.Message;
+    }
+    catch {
+        // not JSON, fall through
+    }
+    return body.trim().slice(0, 300) || 'no response body';
+};
+const isRetryable = (err) => err instanceof HttpError ? err.status >= 500 || err.status === 429 : true;
+const sleep = async (ms) => new Promise(resolve => setTimeout(resolve, ms));
+function buildAddUrl(config) {
+    const url = new URL('api/v0/add', config.apiUrl);
+    url.searchParams.set('cid-version', String(config.cidVersion));
+    url.searchParams.set('pin', String(config.pin));
+    url.searchParams.set('progress', 'false');
+    url.searchParams.set('stream-channels', 'true');
+    return url;
+}
+/** POSTs the tree to Kubo with exponential backoff. Content addressing makes retries idempotent. */
+async function addToKubo(config, entries) {
+    const url = buildAddUrl(config);
+    const headers = {};
+    if (config.auth)
+        headers['Authorization'] = config.auth;
+    for (let attempt = 0;; attempt++) {
+        try {
+            const response = await fetch(url, {
+                method: 'POST',
+                headers,
+                body: await buildAddForm(entries),
+                signal: AbortSignal.timeout(config.timeoutMs)
+            });
+            const body = await response.text();
+            if (!response.ok) {
+                throw new HttpError(response.status, `HTTP ${response.status}: ${errorMessageFromBody(body)}`);
+            }
+            return parseAddResponse(body);
+        }
+        catch (err) {
+            const message = err instanceof Error ? err.message : String(err);
+            if (!isRetryable(err) || attempt >= config.retries) {
+                throw new Error(`IPFS upload to ${redactUrl(url)} failed after ${attempt + 1} attempt(s): ${message}`);
+            }
+            const delay = config.retryBaseMs * 2 ** attempt;
+            warning(`IPFS upload attempt ${attempt + 1} failed (${message}). Retrying in ${delay / 1000}s`);
+            await sleep(delay);
+        }
+    }
+}
+const toPosixRelative = (from, to) => {
+    const rel = external_path_.relative(from, to);
+    if (rel.startsWith('..') || external_path_.isAbsolute(rel))
+        return null;
+    return rel.split(external_path_.sep).join('/');
+};
+async function uploadToIpfs(source, config, artifacts) {
+    const stat = await external_fs_.promises.stat(source).catch(() => null);
+    if (!stat || !stat.isDirectory()) {
+        throw new Error(`IPFS source '${source}' is not a directory`);
+    }
+    const entries = await collectTree(source);
+    const files = entries.filter(e => e.kind === 'file');
+    if (files.length === 0) {
+        warning(`IPFS upload skipped: no files found in '${source}'`);
+        return null;
+    }
+    const bytes = files.reduce((sum, f) => sum + (f.kind === 'file' ? f.size : 0), 0);
+    info(`Uploading ${files.length} file(s), ${bytes} bytes, from '${source}' to IPFS via ${redactUrl(config.apiUrl)}`);
+    const results = await addToKubo(config, entries);
+    const byName = new Map(results.map(r => [r.Name, r.Hash]));
+    const cid = byName.get(IPFS_ROOT);
+    if (!cid) {
+        throw new Error(`IPFS API response did not contain the root directory CID (got ${results.length} entries)`);
+    }
+    const cids = {};
+    for (const artifact of artifacts) {
+        const rel = toPosixRelative(source, artifact.directory);
+        if (rel === null)
+            continue;
+        const artifactCid = byName.get(rel ? `${IPFS_ROOT}/${rel}` : IPFS_ROOT);
+        if (artifactCid)
+            cids[artifact.name] = artifactCid;
+    }
+    const url = config.gatewayUrl ? `${config.gatewayUrl}/ipfs/${cid}/` : '';
+    info(`IPFS root CID: ${cid}${config.pin ? ' (pinned)' : ''}`);
+    for (const [name, artifactCid] of Object.entries(cids)) {
+        info(`- ${name}: ${artifactCid}`);
+    }
+    if (url)
+        info(`Gateway URL: ${url}`);
+    return { cid, cids, url, files: files.length, bytes };
+}
+async function writeIpfsSummary(result) {
+    try {
+        if (!summary_summary || !process.env['GITHUB_STEP_SUMMARY'])
+            return;
+        const rows = [
+            [
+                { data: 'Artifact', header: true },
+                { data: 'CID', header: true }
+            ],
+            ['(root)', result.cid],
+            ...Object.entries(result.cids).map(([name, cid]) => [name, cid])
+        ];
+        let summary = summary_summary
+            .addHeading('IPFS upload', 3)
+            .addTable(rows)
+            .addRaw(`${result.files} file(s), ${result.bytes} bytes`, true);
+        if (result.url)
+            summary = summary.addLink('Open via gateway', result.url);
+        await summary.write();
+    }
+    catch (err) {
+        core_debug(`Could not write job summary: ${String(err)}`);
+    }
+}
+
 ;// CONCATENATED MODULE: ./src/download-artifact.ts
+
 
 
 
@@ -129339,6 +129665,21 @@ async function run() {
     const isDownloadByIds = !!inputs.artifactIds;
     const resolvedPath = external_path_.resolve(inputs.path);
     core_debug(`Resolved path is ${resolvedPath}`);
+    // Validate IPFS settings before downloading anything (fail fast)
+    const ipfsConfig = readIpfsConfig();
+    let ipfsSource = '';
+    if (ipfsConfig) {
+        ipfsSource = external_path_.resolve(ipfsConfig.source
+            ? ipfsConfig.source.replace(/^~/, external_os_.homedir())
+            : resolvedPath);
+        const workspace = process.env['GITHUB_WORKSPACE'];
+        if (!ipfsConfig.source &&
+            workspace &&
+            ipfsSource === external_path_.resolve(workspace)) {
+            throw new Error(`Refusing to upload the whole workspace to IPFS. Set 'path' to a dedicated directory ` +
+                `or set 'ipfs-source' explicitly.`);
+        }
+    }
     const options = {};
     if (inputs.token) {
         const [repositoryOwner, repositoryName] = inputs.repository.split('/');
@@ -129423,15 +129764,14 @@ async function run() {
             info(`- ${artifact.name} (ID: ${artifact.id}, Size: ${artifact.size}, Expected Digest: ${artifact.digest})`);
         });
     }
+    const destinationFor = (artifact) => isSingleArtifactDownload || inputs.mergeMultiple || artifacts.length === 1
+        ? resolvedPath
+        : external_path_.join(resolvedPath, artifact.name);
     const downloadPromises = artifacts.map(artifact => ({
         name: artifact.name,
         promise: lib_artifact.downloadArtifact(artifact.id, {
             ...options,
-            path: isSingleArtifactDownload ||
-                inputs.mergeMultiple ||
-                artifacts.length === 1
-                ? resolvedPath
-                : external_path_.join(resolvedPath, artifact.name),
+            path: destinationFor(artifact),
             expectedHash: artifact.digest,
             skipDecompress: inputs.skipDecompress
         })
@@ -129473,6 +129813,19 @@ async function run() {
     info(`Total of ${artifacts.length} artifact(s) downloaded`);
     setOutput(Outputs.DownloadPath, resolvedPath);
     info('Download artifact has finished successfully');
+    if (ipfsConfig && artifacts.length) {
+        const locations = artifacts.map(artifact => ({
+            name: artifact.name,
+            directory: destinationFor(artifact)
+        }));
+        const result = await uploadToIpfs(ipfsSource, ipfsConfig, locations);
+        if (result) {
+            setOutput(Outputs.IpfsCid, result.cid);
+            setOutput(Outputs.IpfsCids, JSON.stringify(result.cids));
+            setOutput(Outputs.IpfsUrl, result.url);
+            await writeIpfsSummary(result);
+        }
+    }
 }
 run().catch(err => setFailed(`Unable to download artifact(s): ${err.message}`));
 

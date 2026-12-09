@@ -45,9 +45,53 @@ inputs:
       Options: ignore, info, warn, error. Default is error which will fail the action.'
     required: false
     default: 'error'
+  ipfs-upload:
+    description: 'If true, the downloaded artifacts are added to IPFS via the Kubo RPC API after a successful download.'
+    required: false
+    default: 'false'
+  ipfs-api-url:
+    description: 'Base URL of the Kubo RPC API, e.g. https://ipfs-rpc.example.com (without /api/v0).
+      Use an authenticated reverse proxy. Never expose port 5001 publicly. Required if ipfs-upload is true.'
+    required: false
+  ipfs-api-auth:
+    description: 'Full value of the Authorization header sent to the IPFS API, e.g. "Bearer <token>" or "Basic <base64>".
+      Pass it from a secret. It is masked in logs.'
+    required: false
+  ipfs-source:
+    description: 'Directory to upload. Defaults to the resolved download path. Uploading the whole workspace is refused unless set explicitly.'
+    required: false
+  ipfs-pin:
+    description: 'Pin the uploaded content on the IPFS node.'
+    required: false
+    default: 'true'
+  ipfs-cid-version:
+    description: 'CID version, 0 or 1. Version 1 uses raw leaves.'
+    required: false
+    default: '1'
+  ipfs-gateway-url:
+    description: 'Optional gateway base URL, e.g. https://ipfs.example.com. Used to build the ipfs-url output.'
+    required: false
+  ipfs-allow-insecure:
+    description: 'Allow plain http:// to non-loopback hosts. Only for trusted private networks.'
+    required: false
+    default: 'false'
+  ipfs-retries:
+    description: 'Number of retries on network errors, HTTP 429 and HTTP 5xx (exponential backoff).'
+    required: false
+    default: '3'
+  ipfs-timeout:
+    description: 'Timeout of a single upload attempt in seconds.'
+    required: false
+    default: '600'
 outputs:
   download-path:
     description: 'Path of artifact download'
+  ipfs-cid:
+    description: 'Root CID of the uploaded directory (empty if ipfs-upload is false)'
+  ipfs-cids:
+    description: 'JSON object mapping each artifact name to the CID of its directory'
+  ipfs-url:
+    description: 'Gateway URL of the root CID, if ipfs-gateway-url is set'
 runs:
   using: 'node24'
   main: 'dist/index.js'
