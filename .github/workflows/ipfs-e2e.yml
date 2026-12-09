@@ -98,12 +98,12 @@ jobs:
           test "$URL" = "https://ipfs.example.com/ipfs/$CID/" || { echo "FAIL: url"; exit 1; }
           echo "PASS"
 
-      - name: Refuses whole workspace
+      - name: Refuses empty artifact selection
         id: guard
         continue-on-error: true
         uses: ./
         with:
-          pattern: ipfs-e2e-*
+          pattern: does-not-exist-*
           merge-multiple: true
           ipfs-upload: true
           ipfs-api-url: http://127.0.0.1:5001

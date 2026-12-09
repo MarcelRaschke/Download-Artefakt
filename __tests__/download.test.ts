@@ -621,17 +621,13 @@ describe('download', () => {
       jest.restoreAllMocks()
     })
 
-    test('refuses to upload the whole workspace and downloads nothing', async () => {
-      process.env['GITHUB_WORKSPACE'] = '/some/artifact/path'
+    test('rejects absolute custom IPFS source before download', async () => {
       mockInputs({
         [Inputs.IpfsUpload]: true,
-        [Inputs.IpfsApiUrl]: 'http://127.0.0.1:5001'
+        [Inputs.IpfsApiUrl]: 'http://127.0.0.1:5001',
+        [Inputs.IpfsSource]: '/tmp/outside'
       })
-
-      await expect(run()).rejects.toThrow(
-        'Refusing to upload the whole workspace to IPFS'
-      )
-      expect(artifact.default.getArtifact).not.toHaveBeenCalled()
+      await expect(run()).rejects.toThrow('must be a relative path')
       expect(artifact.default.downloadArtifact).not.toHaveBeenCalled()
     })
 
@@ -639,6 +635,7 @@ describe('download', () => {
       const fs = await import('fs')
       const os = await import('os')
       const dest = fs.mkdtempSync(path.join(os.tmpdir(), 'dl-ipfs-'))
+      fs.writeFileSync(path.join(dest, 'preexisting-secret.txt'), 'secret')
       mockInputs({
         [Inputs.Name]: '',
         [Inputs.Pattern]: '',
@@ -682,6 +679,12 @@ describe('download', () => {
       await run()
 
       expect(fetchSpy).toHaveBeenCalledTimes(1)
+      const form = fetchSpy.mock.calls[0][1]?.body as FormData
+      const files = form.getAll('file') as File[]
+      expect(files.map(file => file.name)).not.toContain(
+        'root%2Fpreexisting-secret.txt'
+      )
+      expect(files.map(file => file.name)).toContain('root%2Fweb%2F1.txt')
       const calledUrl = String(fetchSpy.mock.calls[0][0])
       expect(calledUrl).toContain('http://127.0.0.1:5001/api/v0/add?')
       expect(core.setOutput).toHaveBeenCalledWith('ipfs-cid', 'bafyRoot')
@@ -693,6 +696,91 @@ describe('download', () => {
         'ipfs-url',
         'https://ipfs.example.com/ipfs/bafyRoot/'
       )
+    })
+    test('returns no individual CIDs for multiple merged artifacts', async () => {
+      const fs = await import('fs')
+      const os = await import('os')
+      const dest = fs.mkdtempSync(path.join(os.tmpdir(), 'dl-merged-'))
+      mockInputs({
+        [Inputs.Name]: '',
+        [Inputs.Pattern]: '',
+        [Inputs.Path]: dest,
+        [Inputs.MergeMultiple]: true,
+        [Inputs.IpfsUpload]: true,
+        [Inputs.IpfsApiUrl]: 'http://127.0.0.1:5001'
+      })
+      jest.spyOn(artifact.default, 'listArtifacts').mockResolvedValue({
+        artifacts: [
+          {id: 1, name: 'a', size: 1, digest: 'a'},
+          {id: 2, name: 'b', size: 1, digest: 'b'}
+        ]
+      })
+      jest
+        .spyOn(artifact.default, 'downloadArtifact')
+        .mockImplementation(async (id, opts) => {
+          fs.mkdirSync(opts?.path as string, {recursive: true})
+          fs.writeFileSync(
+            path.join(opts?.path as string, `${id}.txt`),
+            'content'
+          )
+          return {digestMismatch: false}
+        })
+      jest
+        .spyOn(globalThis, 'fetch')
+        .mockResolvedValue(
+          new Response(JSON.stringify({Name: 'root', Hash: 'bafyRoot'}))
+        )
+      await run()
+      expect(core.setOutput).toHaveBeenCalledWith('ipfs-cids', '{}')
+    })
+
+    test.each(['../outside', 'link'])(
+      'rejects escaping source %s and removes staging',
+      async source => {
+        const fs = await import('fs')
+        const os = await import('os')
+        const dest = fs.mkdtempSync(path.join(os.tmpdir(), 'dl-source-'))
+        let staging = ''
+        mockInputs({
+          [Inputs.Name]: '',
+          [Inputs.Pattern]: '',
+          [Inputs.Path]: dest,
+          [Inputs.IpfsUpload]: true,
+          [Inputs.IpfsApiUrl]: 'http://127.0.0.1:5001',
+          [Inputs.IpfsSource]: source
+        })
+        jest.spyOn(artifact.default, 'listArtifacts').mockResolvedValue({
+          artifacts: [{id: 1, name: 'a', size: 1, digest: 'a'}]
+        })
+        jest
+          .spyOn(artifact.default, 'downloadArtifact')
+          .mockImplementation(async (_id, opts) => {
+            const target = opts?.path as string
+            fs.mkdirSync(target, {recursive: true})
+            fs.writeFileSync(path.join(target, 'file.txt'), 'content')
+            if (target !== dest) {
+              staging = target
+              fs.symlinkSync(os.tmpdir(), path.join(target, 'link'))
+            }
+            return {digestMismatch: false}
+          })
+        await expect(run()).rejects.toThrow('must stay inside')
+        expect(staging).not.toBe('')
+        expect(fs.existsSync(staging)).toBe(false)
+      }
+    )
+
+    test('fails if no artifact matches when IPFS is enabled', async () => {
+      mockInputs({
+        [Inputs.Name]: '',
+        [Inputs.Pattern]: '',
+        [Inputs.IpfsUpload]: true,
+        [Inputs.IpfsApiUrl]: 'http://127.0.0.1:5001'
+      })
+      jest
+        .spyOn(artifact.default, 'listArtifacts')
+        .mockResolvedValue({artifacts: []})
+      await expect(run()).rejects.toThrow('no artifacts were found')
     })
   })
 })

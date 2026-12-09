@@ -1,4 +1,5 @@
 import * as os from 'os'
+import * as fs from 'fs'
 import * as path from 'path'
 import * as core from '@actions/core'
 import artifactClient from '@actions/artifact'
@@ -65,24 +66,10 @@ export async function run(): Promise<void> {
 
   // Validate IPFS settings before downloading anything (fail fast)
   const ipfsConfig = readIpfsConfig()
-  let ipfsSource = ''
-  if (ipfsConfig) {
-    ipfsSource = path.resolve(
-      ipfsConfig.source
-        ? ipfsConfig.source.replace(/^~/, os.homedir())
-        : resolvedPath
+  if (ipfsConfig?.source && path.isAbsolute(ipfsConfig.source)) {
+    throw new Error(
+      `'ipfs-source' must be a relative path inside the isolated upload directory`
     )
-    const workspace = process.env['GITHUB_WORKSPACE']
-    if (
-      !ipfsConfig.source &&
-      workspace &&
-      ipfsSource === path.resolve(workspace)
-    ) {
-      throw new Error(
-        `Refusing to upload the whole workspace to IPFS. Set 'path' to a dedicated directory ` +
-          `or set 'ipfs-source' explicitly.`
-      )
-    }
   }
 
   const options: FindOptions = {}
@@ -268,17 +255,85 @@ export async function run(): Promise<void> {
   core.setOutput(Outputs.DownloadPath, resolvedPath)
   core.info('Download artifact has finished successfully')
 
-  if (ipfsConfig && artifacts.length) {
-    const locations = artifacts.map(artifact => ({
-      name: artifact.name,
-      directory: destinationFor(artifact)
-    }))
-    const result = await uploadToIpfs(ipfsSource, ipfsConfig, locations)
-    if (result) {
+  if (ipfsConfig) {
+    if (!artifacts.length) {
+      throw new Error('IPFS upload requested but no artifacts were found')
+    }
+    // Re-download into a newly created private directory. The normal download
+    // path can contain unrelated files, symlinks, or earlier run data.
+    const staging = await fs.promises.realpath(
+      await fs.promises.mkdtemp(path.join(os.tmpdir(), 'ipfs-upload-'))
+    )
+    try {
+      const stageDestination = (artifact: Artifact): string =>
+        isSingleArtifactDownload ||
+        inputs.mergeMultiple ||
+        artifacts.length === 1
+          ? staging
+          : path.join(staging, artifact.name)
+      for (const artifact of artifacts) {
+        const target = stageDestination(artifact)
+        const targetRelative = path.relative(staging, target)
+        if (
+          targetRelative === '..' ||
+          targetRelative.startsWith(`..${path.sep}`) ||
+          path.isAbsolute(targetRelative)
+        ) {
+          throw new Error(
+            `Invalid artifact name for IPFS staging: '${artifact.name}'`
+          )
+        }
+        const result = await artifactClient.downloadArtifact(artifact.id, {
+          ...options,
+          path: target,
+          expectedHash: artifact.digest,
+          skipDecompress: inputs.skipDecompress
+        })
+        if (result.digestMismatch) {
+          // An upload must never silently publish a different artifact.
+          throw new Error(
+            `IPFS staging digest validation failed for artifact '${artifact.name}'`
+          )
+        }
+      }
+      const source = path.resolve(staging, ipfsConfig.source || '.')
+      const relative = path.relative(staging, source)
+      if (
+        relative === '..' ||
+        relative.startsWith(`..${path.sep}`) ||
+        path.isAbsolute(relative)
+      ) {
+        throw new Error(
+          `'ipfs-source' must stay inside the isolated upload directory`
+        )
+      }
+      const realSource = await fs.promises.realpath(source)
+      const realStaging = await fs.promises.realpath(staging)
+      const realRelative = path.relative(realStaging, realSource)
+      if (
+        realRelative === '..' ||
+        realRelative.startsWith(`..${path.sep}`) ||
+        path.isAbsolute(realRelative)
+      ) {
+        throw new Error(
+          `'ipfs-source' must stay inside the isolated upload directory`
+        )
+      }
+      // When artifacts share a destination, no individual CID can be attributed.
+      const locations =
+        inputs.mergeMultiple && artifacts.length > 1
+          ? []
+          : artifacts.map(artifact => ({
+              name: artifact.name,
+              directory: stageDestination(artifact)
+            }))
+      const result = await uploadToIpfs(realSource, ipfsConfig, locations)
       core.setOutput(Outputs.IpfsCid, result.cid)
       core.setOutput(Outputs.IpfsCids, JSON.stringify(result.cids))
       core.setOutput(Outputs.IpfsUrl, result.url)
       await writeIpfsSummary(result)
+    } finally {
+      await fs.promises.rm(staging, {recursive: true, force: true})
     }
   }
 }

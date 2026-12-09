@@ -77646,6 +77646,8 @@ __nccwpck_require__.d(mappers_namespaceObject, {
 
 // EXTERNAL MODULE: external "os"
 var external_os_ = __nccwpck_require__(857);
+// EXTERNAL MODULE: external "fs"
+var external_fs_ = __nccwpck_require__(9896);
 // EXTERNAL MODULE: external "path"
 var external_path_ = __nccwpck_require__(6928);
 ;// CONCATENATED MODULE: ./node_modules/@actions/core/lib/utils.js
@@ -77778,8 +77780,6 @@ function escapeProperty(s) {
 //# sourceMappingURL=command.js.map
 ;// CONCATENATED MODULE: external "crypto"
 const external_crypto_namespaceObject = __WEBPACK_EXTERNAL_createRequire(import.meta.url)("crypto");
-// EXTERNAL MODULE: external "fs"
-var external_fs_ = __nccwpck_require__(9896);
 ;// CONCATENATED MODULE: ./node_modules/@actions/core/lib/file-command.js
 // For internal use, subject to change.
 // We use any as a valid input type
@@ -129525,6 +129525,7 @@ async function addToKubo(config, entries) {
         try {
             const response = await fetch(url, {
                 method: 'POST',
+                redirect: 'manual',
                 headers,
                 body: await buildAddForm(entries),
                 signal: AbortSignal.timeout(config.timeoutMs)
@@ -129560,8 +129561,7 @@ async function uploadToIpfs(source, config, artifacts) {
     const entries = await collectTree(source);
     const files = entries.filter(e => e.kind === 'file');
     if (files.length === 0) {
-        warning(`IPFS upload skipped: no files found in '${source}'`);
-        return null;
+        throw new Error(`IPFS upload failed: no files found in '${source}'`);
     }
     const bytes = files.reduce((sum, f) => sum + (f.kind === 'file' ? f.size : 0), 0);
     info(`Uploading ${files.length} file(s), ${bytes} bytes, from '${source}' to IPFS via ${redactUrl(config.apiUrl)}`);
@@ -129622,6 +129622,7 @@ async function writeIpfsSummary(result) {
 
 
 
+
 const PARALLEL_DOWNLOADS = 5;
 const chunk = (arr, n) => arr.reduce((acc, cur, i) => {
     const index = Math.floor(i / n);
@@ -129667,18 +129668,8 @@ async function run() {
     core_debug(`Resolved path is ${resolvedPath}`);
     // Validate IPFS settings before downloading anything (fail fast)
     const ipfsConfig = readIpfsConfig();
-    let ipfsSource = '';
-    if (ipfsConfig) {
-        ipfsSource = external_path_.resolve(ipfsConfig.source
-            ? ipfsConfig.source.replace(/^~/, external_os_.homedir())
-            : resolvedPath);
-        const workspace = process.env['GITHUB_WORKSPACE'];
-        if (!ipfsConfig.source &&
-            workspace &&
-            ipfsSource === external_path_.resolve(workspace)) {
-            throw new Error(`Refusing to upload the whole workspace to IPFS. Set 'path' to a dedicated directory ` +
-                `or set 'ipfs-source' explicitly.`);
-        }
+    if (ipfsConfig?.source && external_path_.isAbsolute(ipfsConfig.source)) {
+        throw new Error(`'ipfs-source' must be a relative path inside the isolated upload directory`);
     }
     const options = {};
     if (inputs.token) {
@@ -129813,17 +129804,68 @@ async function run() {
     info(`Total of ${artifacts.length} artifact(s) downloaded`);
     setOutput(Outputs.DownloadPath, resolvedPath);
     info('Download artifact has finished successfully');
-    if (ipfsConfig && artifacts.length) {
-        const locations = artifacts.map(artifact => ({
-            name: artifact.name,
-            directory: destinationFor(artifact)
-        }));
-        const result = await uploadToIpfs(ipfsSource, ipfsConfig, locations);
-        if (result) {
+    if (ipfsConfig) {
+        if (!artifacts.length) {
+            throw new Error('IPFS upload requested but no artifacts were found');
+        }
+        // Re-download into a newly created private directory. The normal download
+        // path can contain unrelated files, symlinks, or earlier run data.
+        const staging = await external_fs_.promises.realpath(await external_fs_.promises.mkdtemp(external_path_.join(external_os_.tmpdir(), 'ipfs-upload-')));
+        try {
+            const stageDestination = (artifact) => isSingleArtifactDownload ||
+                inputs.mergeMultiple ||
+                artifacts.length === 1
+                ? staging
+                : external_path_.join(staging, artifact.name);
+            for (const artifact of artifacts) {
+                const target = stageDestination(artifact);
+                const targetRelative = external_path_.relative(staging, target);
+                if (targetRelative === '..' ||
+                    targetRelative.startsWith(`..${external_path_.sep}`) ||
+                    external_path_.isAbsolute(targetRelative)) {
+                    throw new Error(`Invalid artifact name for IPFS staging: '${artifact.name}'`);
+                }
+                const result = await lib_artifact.downloadArtifact(artifact.id, {
+                    ...options,
+                    path: target,
+                    expectedHash: artifact.digest,
+                    skipDecompress: inputs.skipDecompress
+                });
+                if (result.digestMismatch) {
+                    // An upload must never silently publish a different artifact.
+                    throw new Error(`IPFS staging digest validation failed for artifact '${artifact.name}'`);
+                }
+            }
+            const source = external_path_.resolve(staging, ipfsConfig.source || '.');
+            const relative = external_path_.relative(staging, source);
+            if (relative === '..' ||
+                relative.startsWith(`..${external_path_.sep}`) ||
+                external_path_.isAbsolute(relative)) {
+                throw new Error(`'ipfs-source' must stay inside the isolated upload directory`);
+            }
+            const realSource = await external_fs_.promises.realpath(source);
+            const realStaging = await external_fs_.promises.realpath(staging);
+            const realRelative = external_path_.relative(realStaging, realSource);
+            if (realRelative === '..' ||
+                realRelative.startsWith(`..${external_path_.sep}`) ||
+                external_path_.isAbsolute(realRelative)) {
+                throw new Error(`'ipfs-source' must stay inside the isolated upload directory`);
+            }
+            // When artifacts share a destination, no individual CID can be attributed.
+            const locations = inputs.mergeMultiple && artifacts.length > 1
+                ? []
+                : artifacts.map(artifact => ({
+                    name: artifact.name,
+                    directory: stageDestination(artifact)
+                }));
+            const result = await uploadToIpfs(realSource, ipfsConfig, locations);
             setOutput(Outputs.IpfsCid, result.cid);
             setOutput(Outputs.IpfsCids, JSON.stringify(result.cids));
             setOutput(Outputs.IpfsUrl, result.url);
             await writeIpfsSummary(result);
+        }
+        finally {
+            await external_fs_.promises.rm(staging, { recursive: true, force: true });
         }
     }
 }
