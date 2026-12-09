@@ -8,7 +8,17 @@ export enum Inputs {
   MergeMultiple = 'merge-multiple',
   ArtifactIds = 'artifact-ids',
   SkipDecompress = 'skip-decompress',
-  DigestMismatch = 'digest-mismatch'
+  DigestMismatch = 'digest-mismatch',
+  IpfsUpload = 'ipfs-upload',
+  IpfsApiUrl = 'ipfs-api-url',
+  IpfsApiAuth = 'ipfs-api-auth',
+  IpfsSource = 'ipfs-source',
+  IpfsPin = 'ipfs-pin',
+  IpfsCidVersion = 'ipfs-cid-version',
+  IpfsGatewayUrl = 'ipfs-gateway-url',
+  IpfsAllowInsecure = 'ipfs-allow-insecure',
+  IpfsRetries = 'ipfs-retries',
+  IpfsTimeout = 'ipfs-timeout'
 }
 
 export enum DigestMismatchBehavior {
@@ -19,5 +29,8 @@ export enum DigestMismatchBehavior {
 }
 
 export enum Outputs {
-  DownloadPath = 'download-path'
+  DownloadPath = 'download-path',
+  IpfsCid = 'ipfs-cid',
+  IpfsCids = 'ipfs-cids',
+  IpfsUrl = 'ipfs-url'
 }
